@@ -1,0 +1,7 @@
+# Package name is an assumption - the docs show `from nado_protocol...`
+# imports but I don't have direct confirmation this is also the exact
+# PyPI package name. If `pip install nado-protocol` fails, check
+# Nado's docs for the correct install instructions (likely near the
+# Python SDK section) and this line will need fixing.
+nado-protocol
+websockets
