@@ -13,22 +13,21 @@ same way they were on Decibel (uncomment + fill in).
 
 import os
 
-# --- Credentials (Ink Sepolia testnet - confirmed no real funds ever
-# touch this key, per direct confirmation) ---
+# --- Credentials (Ink mainnet) ---
 PRIVATE_KEY_HEX = os.environ.get("NADO_PRIVATE_KEY_HEX")
-WALLET_ADDRESS = "0x6Ba7102cd3984ac9B21AD31f215271724D770031"
+WALLET_ADDRESS = "0x7F59BD861eE66718460eCDC88d1C77E97eE9A644"
 SUBACCOUNT_NAME = "default"  # Nado's default subaccount name - matches what you already funded
 
-# --- Network: Ink Sepolia (testnet) ---
+# --- Network: Ink mainnet ---
 # CHAIN_ID confirmed from Nado's own docs (Mainnet: 57073, Testnet: 763373)
-CHAIN_ID = 763373
-IS_MAINNET = False
+CHAIN_ID = 57073
+IS_MAINNET = True
 
 # Confirmed directly from Nado's docs (Endpoints + Subscriptions pages).
 # Using the unified endpoint pattern they recommend for new integrations.
-GATEWAY_REST_URL = "https://api.test.nado.xyz/gateway/v1"
-GATEWAY_WS_URL = "wss://api.test.nado.xyz/gateway/v1/ws"
-SUBSCRIPTIONS_WS_URL = "wss://api.test.nado.xyz/gateway/v1/subscribe"
+GATEWAY_REST_URL = "https://api.prod.nado.xyz/gateway/v1"
+GATEWAY_WS_URL = "wss://api.prod.nado.xyz/gateway/v1/ws"
+SUBSCRIPTIONS_WS_URL = "wss://api.prod.nado.xyz/gateway/v1/subscribe"
 
 # --- Markets to trade ---
 # Starting with PUMP only, per request. product_id confirmed directly
@@ -76,10 +75,10 @@ BINANCE_WHISPER_SLOW_HALFLIFE_SEC = 5.0
 # margin/leverage sizing manually the same way as before, so these are
 # starting points to adjust, not derived from anything Nado-specific.
 MARKET_MAX_NOTIONAL_USD = {
-    "PUMP/USD": 400.0,
+    "PUMP/USD": 200.0,
 }
 MARKET_TAKER_MAX_NOTIONAL_USD = {
-    "PUMP/USD": 200.0,
+    "PUMP/USD": 110.0,
 }
 
 # Leverage - confirmed by you directly (10x on Nado for PUMP). Not
@@ -119,7 +118,7 @@ EMA_TERMS = [
 DIRECTIONAL_HYSTERESIS_RATIO = 0.75
 DIRECTIONAL_STRONG_EDGE_SCORE = 2.0
 DELTA_SKEW_SLOPE = 5.0
-MIN_SIZE_FRAC = 0.3  # 0.3 x $400 ceiling = $120, clears Nado's confirmed $100 minimum (0.2 gave $80, which was rejected outright)
+MIN_SIZE_FRAC = 0.55  # 0.55 x $200 ceiling = $110, clears Nado's confirmed $100 minimum (0.2 gave $80, which was rejected outright)
 CORRECTOR_POSITION_MAX_MARKOUT_BPS = 20.0
 KILL_SWITCH_ACTION_FAILURE_WINDOW_SEC = 1.0
 KILL_SWITCH_ACTION_FAILURE_THRESHOLD = 10
@@ -128,7 +127,7 @@ SHUTDOWN_CLOSE_SLIPPAGE_BPS = 50.0
 SHUTDOWN_MAX_ATTEMPTS = 5
 SHUTDOWN_RETRY_SEC = 0.25
 TAKER_ENABLED = True
-TAKER_REQUIRED_EDGE_BPS = 7.0
+TAKER_REQUIRED_EDGE_BPS = 9.0
 TAKER_FULL_SIZE_EDGE_BPS = 20.0
 TAKER_COOLDOWN_SEC = 5.0
 POLL_INTERVAL_SEC = 1.0

@@ -375,7 +375,7 @@ def maybe_fire_taker(m: MarketState, fair_bid: float, fair_ask: float, best_bid:
         max_position_notional=m.max_notional_usd,
         max_taker_notional=m.taker_max_notional_usd,
         tick_size=m.tick_size_human, lot_size=m.lot_size_human,
-        min_size=m.min_notional_usd / max(best_bid, best_ask, 1e-9),  # notional floor -> approx base-unit floor
+        min_notional_usd=m.min_notional_usd,
     )
     if order is None:
         return
@@ -555,29 +555,92 @@ def _open_order_digests(orders) -> list:
     return [o.digest if hasattr(o, "digest") else o.get("digest") for o in orders]
 
 
+def _cancelled_order_digests(result) -> list:
+    data = result.data if hasattr(result, "data") else result.get("data")
+    if data is None:
+        return []
+    orders = data.cancelled_orders if hasattr(data, "cancelled_orders") else data.get("cancelled_orders", [])
+    return _open_order_digests(orders)
+
+
+def _locally_tracked_order_digests(m: MarketState) -> list:
+    return [
+        resting.digest
+        for resting in (m.bid_resting, m.ask_resting)
+        if resting.is_active() and resting.digest
+    ]
+
+
 def _cancel_and_verify_all_orders(m: MarketState) -> bool:
     for attempt in range(1, config.SHUTDOWN_MAX_ATTEMPTS + 1):
         _wait_for_rate_limit_pause()
+        tracked_digests = _locally_tracked_order_digests(m)
         try:
-            client.cancel_all_orders(m.product_id)
-            orders = client.get_open_orders(m.product_id)
+            result = client.cancel_all_orders(m.product_id)
+            cancelled_digests = _cancelled_order_digests(result)
+            logger.info(
+                f"  [{m.name}] product cancel returned {len(cancelled_digests)} cancelled order(s): "
+                f"{cancelled_digests}"
+            )
         except Exception as e:
             if _is_rate_limit_error(e):
                 _pause_for_rate_limit(e)
             else:
-                logger.warning(f"[{m.name}] cancel/verify attempt {attempt} FAILED: {e}")
+                logger.warning(f"[{m.name}] product cancel attempt {attempt} FAILED: {e}")
             time.sleep(config.SHUTDOWN_RETRY_SEC)
             continue
 
-        if not orders:
+        missing_digests = [digest for digest in tracked_digests if digest not in cancelled_digests]
+        for digest in missing_digests:
+            _wait_for_rate_limit_pause()
+            try:
+                result = client.cancel_order(m.product_id, digest)
+                direct_cancelled = _cancelled_order_digests(result)
+                if digest in direct_cancelled:
+                    logger.info(f"  [{m.name}] directly cancelled tracked order {digest}")
+                else:
+                    logger.warning(
+                        f"[{m.name}] direct cancel response did not confirm tracked order {digest}"
+                    )
+            except Exception as e:
+                if _is_rate_limit_error(e):
+                    _pause_for_rate_limit(e)
+                else:
+                    logger.warning(f"[{m.name}] direct cancel of tracked order {digest} FAILED: {e}")
+
+        time.sleep(config.SHUTDOWN_RETRY_SEC)
+        consecutive_empty = 0
+        for verification in range(1, 3):
+            _wait_for_rate_limit_pause()
+            try:
+                orders = client.get_open_orders(m.product_id)
+            except Exception as e:
+                if _is_rate_limit_error(e):
+                    _pause_for_rate_limit(e)
+                else:
+                    logger.warning(
+                        f"[{m.name}] open-order verification {verification}/2 "
+                        f"on attempt {attempt} FAILED: {e}"
+                    )
+                break
+
+            if orders:
+                logger.warning(
+                    f"[{m.name}] {len(orders)} order(s) still open after cancel attempt {attempt}: "
+                    f"{_open_order_digests(orders)}"
+                )
+                break
+
+            consecutive_empty += 1
+            logger.info(f"  [{m.name}] open-order verification {verification}/2: empty")
+            if verification < 2:
+                time.sleep(config.SHUTDOWN_RETRY_SEC)
+
+        if consecutive_empty == 2:
             _clear_local_resting(m)
-            logger.info(f"  [{m.name}] verified: no open orders")
+            logger.info(f"  [{m.name}] verified twice: no open orders")
             return True
 
-        logger.warning(
-            f"[{m.name}] {len(orders)} order(s) still open after cancel attempt {attempt}: "
-            f"{_open_order_digests(orders)}"
-        )
         time.sleep(config.SHUTDOWN_RETRY_SEC)
 
     return False

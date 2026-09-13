@@ -114,7 +114,7 @@ def decide_taker(
     max_taker_notional: float,
     tick_size: float,
     lot_size: float,
-    min_size: float,
+    min_notional_usd: float,
 ) -> Tuple[Optional[Order], float, float]:
     """Returns (order, stronger_edge_bps, edge_fraction). order is None
     if nothing fires this cycle (edge_fraction/stronger_edge_bps are
@@ -136,17 +136,11 @@ def decide_taker(
     number to compare against maker's distance_ratio-based buckets
     later even though the two are computed differently.
 
-    min_size: the exchange's real minimum tradeable size - NOT the
-    same as lot_size (the size increment/granularity). Confirmed as a
-    real, distinct gap in a live session: a size floored to a valid
-    lot could still be below min_size, and got rejected outright
-    (ESIZE_NOT_RESPECTING_MIN_SIZE) - a wasted transaction. Unlike a
-    reduce-only order, a taker order can't safely be bumped up to
-    min_size to route around this (reduce-only orders can never fill
-    for more than the real position regardless of requested size -
-    that guarantee doesn't apply here, so inflating size would create
-    real, unwanted exposure). The correct fix is to simply not fire
-    when the edge-scaled size would land below min_size."""
+    min_notional_usd: the configured quote-currency floor for a taker.
+    Once the required edge is cleared, taker size scales linearly from
+    this floor at TAKER_REQUIRED_EDGE_BPS to max_taker_notional at
+    TAKER_FULL_SIZE_EDGE_BPS. The floor is rounded up to a valid lot;
+    if depth or position headroom cannot support it, no order fires."""
     if not config.TAKER_ENABLED or max_taker_notional <= 0:
         return None, 0.0, 0.0
 
@@ -188,18 +182,25 @@ def decide_taker(
     if position_headroom < lot_size:
         return None, 0.0, 0.0
 
-    inv_mult = _inventory_multiplier(projected_position, max_position_notional, is_buy, limit_price)
-    target_notional = min(
-        max_taker_notional * edge_fraction * inv_mult,
-        max_taker_notional,
-        depth_size * limit_price,
-        position_headroom * limit_price,
-    )
-    if target_notional <= 0:
+    minimum_size = ceil_to_step(min_notional_usd / limit_price, lot_size)
+    maximum_size = floor_to_step(max_taker_notional / limit_price, lot_size)
+    if minimum_size < lot_size or maximum_size < minimum_size:
         return None, 0.0, 0.0
 
-    size = floor_to_step(target_notional / limit_price, lot_size)
-    if size < lot_size or size < min_size:
+    target_notional = min_notional_usd + (
+        (max_taker_notional - min_notional_usd) * edge_fraction
+    )
+    target_size = max(
+        minimum_size,
+        floor_to_step(target_notional / limit_price, lot_size),
+    )
+    available_size = min(
+        maximum_size,
+        floor_to_step(depth_size, lot_size),
+        floor_to_step(position_headroom, lot_size),
+    )
+    size = min(target_size, available_size)
+    if size < minimum_size:
         return None, 0.0, 0.0
 
     return Order(is_buy, limit_price, size, False), stronger_edge, edge_fraction
