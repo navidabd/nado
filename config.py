@@ -75,10 +75,10 @@ BINANCE_WHISPER_SLOW_HALFLIFE_SEC = 5.0
 # margin/leverage sizing manually the same way as before, so these are
 # starting points to adjust, not derived from anything Nado-specific.
 MARKET_MAX_NOTIONAL_USD = {
-    "PUMP/USD": 200.0,
+    "PUMP/USD": 40.0,
 }
 MARKET_TAKER_MAX_NOTIONAL_USD = {
-    "PUMP/USD": 110.0,
+    "PUMP/USD": 40.0,
 }
 
 # Leverage - confirmed by you directly (10x on Nado for PUMP). Not
@@ -92,21 +92,15 @@ MARKET_LEVERAGE = {
 }
 DEFAULT_LEVERAGE = 10
 
-# Explicit minimum notional floor, applied uniformly to maker, taker,
-# and reduce-only order sizing - same deliberate-constant pattern
-# Decibel used ($10 there), scaled 10x for Nado per your own
-# diagnosis: limit orders reject below $100 notional, and although
-# takers can technically go under that, they still get charged as if
-# the order were $100 - so every order path should just respect $100
-# as the real floor, not whatever a market's own reported min_size
-# happens to say (that field's exact formula turned out to be more
-# subtle than it first looked - see MarketState's comment in main.py).
+# Conservative floor retained for maker and emergency sizing. Normal
+# taker entries use the separate smaller floor below.
 MIN_NOTIONAL_USD = 100.0
+TAKER_MIN_NOTIONAL_USD = 20.0
 
 # --- Everything below this line is UNCHANGED from the Decibel config,
 # copied exactly as requested - no strategy logic or tuning touched. ---
 
-MIN_SPREAD_BPS = 7.0
+MIN_SPREAD_BPS = 10.0
 MAX_SPREAD_BPS = 20.0
 DIRECTIONAL_EDGE_FLOOR_BPS = 1.0
 DIRECTIONAL_EDGE_SPREAD_MULT = 2.0
@@ -118,7 +112,7 @@ EMA_TERMS = [
 DIRECTIONAL_HYSTERESIS_RATIO = 0.75
 DIRECTIONAL_STRONG_EDGE_SCORE = 2.0
 DELTA_SKEW_SLOPE = 5.0
-MIN_SIZE_FRAC = 0.55  # 0.55 x $200 ceiling = $110, clears Nado's confirmed $100 minimum (0.2 gave $80, which was rejected outright)
+MIN_SIZE_FRAC = 0.7  # Maker-entry sizing fraction; dormant while maker entries are disabled.
 CORRECTOR_POSITION_MAX_MARKOUT_BPS = 20.0
 KILL_SWITCH_ACTION_FAILURE_WINDOW_SEC = 1.0
 KILL_SWITCH_ACTION_FAILURE_THRESHOLD = 10
@@ -126,6 +120,9 @@ RATE_LIMIT_PAUSE_SEC = 1.0
 SHUTDOWN_CLOSE_SLIPPAGE_BPS = 50.0
 SHUTDOWN_MAX_ATTEMPTS = 5
 SHUTDOWN_RETRY_SEC = 0.25
+STOP_LOSS_BPS = 60.0
+STOP_LOSS_COOLDOWN_SEC = 300.0
+MAKER_ENTRY_ENABLED = False
 TAKER_ENABLED = True
 TAKER_REQUIRED_EDGE_BPS = 9.0
 TAKER_FULL_SIZE_EDGE_BPS = 20.0

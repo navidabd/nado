@@ -32,8 +32,9 @@ from decimal import Decimal
 from nado_protocol.client import create_nado_client, NadoClientMode
 from nado_protocol.engine_client.types.execute import (
     PlaceOrderParams, OrderParams, CancelOrdersParams, CancelAndPlaceParams,
-    CancelProductOrdersParams,
+    CancelAndPlaceRequest, CancelProductOrdersParams,
 )
+from nado_protocol.contracts.types import NadoExecuteType
 from nado_protocol.utils.order import build_appendix
 from nado_protocol.utils.expiration import OrderType, get_expiration_timestamp
 from nado_protocol.utils.bytes32 import subaccount_to_hex
@@ -149,7 +150,7 @@ def place_order(product_id: int, price: float, size: float, is_buy: bool,
     docstring, point 1."""
     client = get_client()
     order = _build_order(product_id, price, size, is_buy, price_increment_x18,
-                          size_increment_x18, OrderType.DEFAULT, reduce_only, expiration_sec)
+                          size_increment_x18, OrderType.POST_ONLY, reduce_only, expiration_sec)
     params = PlaceOrderParams(product_id=product_id, order=order)
     return client.market.place_order(params)
 
@@ -175,22 +176,44 @@ def cancel_and_place(product_id: int, cancel_digest: str, price: float, size: fl
     installed SDK). This is what apply_side uses once a side already
     has a resting order to replace.
 
-    place_requires_unfilled is deliberately left at its default
-    (false): if the old order already partially or fully filled before
-    this request lands, we still want the new quote placed regardless
-    - that's the right behavior for a market maker requoting, not an
-    edge case to guard against."""
+    The replacement uses Nado's place_requires_unfilled guard: if the
+    old order partially or fully filled before this request lands, the
+    new quote is aborted rather than creating duplicate exposure.
+
+    nado-protocol 2.0.0's request model predates this API field, so the
+    SDK still prepares and signs both transactions and we add the
+    documented field to its serialized request before submission."""
     client = get_client()
     order = _build_order(product_id, price, size, is_buy, price_increment_x18,
-                          size_increment_x18, OrderType.DEFAULT, reduce_only, expiration_sec)
+                          size_increment_x18, OrderType.POST_ONLY, reduce_only, expiration_sec)
     place_params = PlaceOrderParams(product_id=product_id, order=order)
     cancel_params = CancelOrdersParams(
         sender=get_subaccount_hex(),
         productIds=[product_id],
         digests=[cancel_digest],
     )
-    params = CancelAndPlaceParams(cancel_orders=cancel_params, place_order=place_params)
-    return client.market.cancel_and_place(params)
+    engine = client.context.engine_client
+    cancel_params = engine.prepare_execute_params(
+        CancelOrdersParams.model_validate(cancel_params), True
+    )
+    cancel_params.signature = cancel_params.signature or engine._sign(
+        NadoExecuteType.CANCEL_ORDERS, cancel_params.dict()
+    )
+    place_params = PlaceOrderParams.model_validate(place_params)
+    place_params.order = engine.prepare_execute_params(place_params.order, True)
+    place_params.signature = place_params.signature or engine._sign(
+        NadoExecuteType.PLACE_ORDER,
+        place_params.order.dict(),
+        place_params.product_id,
+    )
+    request = CancelAndPlaceRequest(
+        cancel_and_place=CancelAndPlaceParams(
+            cancel_orders=cancel_params,
+            place_order=place_params,
+        )
+    )
+    request.cancel_and_place["place_requires_unfilled"] = True
+    return engine._execute(request)
 
 
 def cancel_order(product_id: int, digest: str) -> dict:

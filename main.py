@@ -127,12 +127,15 @@ class MarketState:
         self.position = {"size": 0.0, "entry_price": None}
         self.local_position_delta = 0.0
         self.local_entry_price = None
+        self.stop_loss_entry_price = None
+        self.stop_loss_side = 0
         self.last_position_poll = 0.0
         self.position_refresh_version = 0
         self.required_position_refresh_version = 0
         self.equity = None
         self.leverage = config.MARKET_LEVERAGE.get(name, config.DEFAULT_LEVERAGE)
         self.max_notional_usd = config.MARKET_MAX_NOTIONAL_USD[name]
+        self.taker_min_notional_usd = config.TAKER_MIN_NOTIONAL_USD
         self.taker_max_notional_usd = config.MARKET_TAKER_MAX_NOTIONAL_USD[name]
         self.kill_switch = KillSwitch()
         self.last_taker_fire_time = 0.0
@@ -160,14 +163,36 @@ class MarketState:
 
             if abs(new_position) < 1e-9:
                 self.local_entry_price = None
-            elif old_position == 0 or (old_position > 0) != (new_position > 0):
-                self.local_entry_price = fill_price
-            elif abs(new_position) > abs(old_position):
-                old_abs = abs(old_position)
-                base_entry = old_entry if old_entry is not None else fill_price
-                self.local_entry_price = (old_abs * base_entry + size * fill_price) / (old_abs + size)
+            else:
+                new_side = 1 if new_position > 0 else -1
+                if old_position == 0 or (old_position > 0) != (new_position > 0):
+                    self.local_entry_price = fill_price
+                elif abs(new_position) > abs(old_position):
+                    old_abs = abs(old_position)
+                    base_entry = old_entry if old_entry is not None else fill_price
+                    self.local_entry_price = (old_abs * base_entry + size * fill_price) / (old_abs + size)
+
+                if self.stop_loss_entry_price is None:
+                    self.stop_loss_entry_price = fill_price
+                    self.stop_loss_side = new_side
 
             self.local_position_delta += signed_delta
+
+    def stop_loss_snapshot(self):
+        with self._position_lock:
+            return (
+                self.position["size"] + self.local_position_delta,
+                self.stop_loss_entry_price,
+                self.stop_loss_side,
+            )
+
+    def set_verified_flat(self):
+        with self._position_lock:
+            self.position = {"size": 0.0, "entry_price": None}
+            self.local_position_delta = 0.0
+            self.local_entry_price = None
+            self.stop_loss_entry_price = None
+            self.stop_loss_side = 0
 
     def refresh_position_and_equity(self, position, equity):
         with self._position_lock:
@@ -176,6 +201,9 @@ class MarketState:
                 self.position = position
                 self.local_position_delta = 0.0
                 self.local_entry_price = None
+                if abs(position["size"]) < 1e-9:
+                    self.stop_loss_entry_price = None
+                    self.stop_loss_side = 0
                 was_waiting = self.position_refresh_version < self.required_position_refresh_version
                 self.position_refresh_version += 1
                 resumed = was_waiting and self.position_refresh_version >= self.required_position_refresh_version
@@ -208,6 +236,8 @@ _shutdown_requested = False
 _shutdown_reason = None
 _rate_limit_until = 0.0
 _rate_limit_lock = threading.Lock()
+_stop_loss_active = False
+_stop_loss_cooldown_until = 0.0
 
 
 def _is_rate_limit_error(error) -> bool:
@@ -218,6 +248,17 @@ def _is_rate_limit_error(error) -> bool:
 def _is_reduce_only_position_error(error) -> bool:
     text = str(error).lower()
     return '"error_code":2064' in text or "reduce only order increases position" in text
+
+
+def _is_cancel_and_place_fill_guard_error(error) -> bool:
+    text = str(error).lower()
+    return ("execute_cancel_and_place" in text
+            and ("2120" in text or "2121" in text))
+
+
+def _is_post_only_cross_error(error) -> bool:
+    text = str(error).lower().replace("_", "-")
+    return "post-only" in text and ("cross" in text or "take liquidity" in text)
 
 
 def _pause_for_rate_limit(error):
@@ -255,7 +296,7 @@ def _request_shutdown(reason: str):
 
 
 def _submission_blocked(m: MarketState) -> bool:
-    return (_shutdown_requested or m.kill_switch.is_latched
+    return (_shutdown_requested or _stop_loss_active or m.kill_switch.is_latched
             or not m.position_refresh_ready() or _rate_limit_remaining() > 0)
 
 
@@ -313,6 +354,10 @@ def apply_side(m: MarketState, resting: Resting, order, label: str):
                 cancel_if_resting(m, resting, label)  # clear a stale/uncertain digest first
                 if resting.is_active() or _submission_blocked(m):
                     return
+                # Do not replace immediately after reconciling an uncertain
+                # order. Wait for an authoritative position refresh first.
+                m.require_position_refresh()
+                return
             result = client.place_order(
                 m.product_id, order.price, order.size, order.is_buy,
                 price_increment_x18=m.price_increment_x18, size_increment_x18=m.size_increment_x18,
@@ -331,6 +376,20 @@ def apply_side(m: MarketState, resting: Resting, order, label: str):
         if _is_rate_limit_error(e):
             _pause_for_rate_limit(e)
             return
+        if _is_cancel_and_place_fill_guard_error(e):
+            resting.uncertain = True
+            m.require_position_refresh()
+            logger.info(
+                f"  [{m.name}] {label} replacement aborted because the old order "
+                "filled or could not be cancelled - waiting for a position refresh"
+            )
+            return
+        if _is_post_only_cross_error(e):
+            if resting.is_active():
+                resting.uncertain = True
+                m.require_position_refresh()
+            logger.info(f"  [{m.name}] {label} post-only quote would cross - skipped")
+            return
         if order.reduce_only and _is_reduce_only_position_error(e):
             resting.uncertain = True
             m.require_position_refresh()
@@ -344,6 +403,13 @@ def apply_side(m: MarketState, resting: Resting, order, label: str):
         m.kill_switch.report_action_failure(time.time(), detail=f"{label} apply: {e}")
 
 
+def maker_order_for_current_mode(order):
+    """Keep reduce-only maker exits active in taker-only entry mode."""
+    if order is None or config.MAKER_ENTRY_ENABLED or order.reduce_only:
+        return order
+    return None
+
+
 def process_new_fills(listener: NadoListener, markets_by_product: dict):
     for f in listener.get_new_fills():
         pid = f.get("product_id")
@@ -353,7 +419,49 @@ def process_new_fills(listener: NadoListener, markets_by_product: dict):
         signed_delta = f["size"] if f["is_bid"] else -f["size"]
         logger.info(f"FILL: {'BUY' if f['is_bid'] else 'SELL'} {f['size']} @ {f['price']} "
                     f"product={pid} fee={f['fee']} taker={f['is_taker']}")
+        _, previous_stop_entry, previous_stop_side = m.stop_loss_snapshot()
         m.apply_fill(signed_delta, f["price"])
+        position, stop_entry, stop_side = m.stop_loss_snapshot()
+        if stop_entry is not None and (
+                previous_stop_entry is None or previous_stop_side != stop_side):
+            direction = "LONG" if stop_side > 0 else "SHORT"
+            distance = config.STOP_LOSS_BPS / 10_000.0
+            stop_price = stop_entry * (1.0 - distance if stop_side > 0 else 1.0 + distance)
+            logger.warning(
+                f"[{m.name}] fixed {direction} stop armed from first fill: "
+                f"entry={stop_entry:.{m.price_decimals}f} "
+                f"stop={stop_price:.{m.price_decimals}f} position={position:.6f}"
+            )
+
+
+def _triggered_stop_loss(markets: list, listener: NadoListener):
+    for m in markets:
+        position, entry_price, entry_side = m.stop_loss_snapshot()
+        if entry_price is None or abs(position) < 1e-9:
+            continue
+
+        current_side = 1 if position > 0 else -1
+        if current_side != entry_side:
+            continue
+
+        depth = listener.get_best_bid_ask(m.product_id)
+        if depth is None:
+            continue
+        best_bid, best_ask = depth
+
+        distance = config.STOP_LOSS_BPS / 10_000.0
+        if current_side > 0:
+            stop_price = entry_price * (1.0 - distance)
+            exit_price = best_bid
+            triggered = exit_price <= stop_price
+        else:
+            stop_price = entry_price * (1.0 + distance)
+            exit_price = best_ask
+            triggered = exit_price >= stop_price
+
+        if triggered:
+            return m, position, entry_price, stop_price, exit_price
+    return None
 
 
 def maybe_fire_taker(m: MarketState, fair_bid: float, fair_ask: float, best_bid: float, best_ask: float,
@@ -375,7 +483,7 @@ def maybe_fire_taker(m: MarketState, fair_bid: float, fair_ask: float, best_bid:
         max_position_notional=m.max_notional_usd,
         max_taker_notional=m.taker_max_notional_usd,
         tick_size=m.tick_size_human, lot_size=m.lot_size_human,
-        min_notional_usd=m.min_notional_usd,
+        min_notional_usd=m.taker_min_notional_usd,
     )
     if order is None:
         return
@@ -536,6 +644,11 @@ def run_one_cycle_submit(m: MarketState, listener: NadoListener, binance_listene
         if decision.edge_regime != "Neutral":
             logger.info(snapshot_line)
 
+    # Taker-only entry mode still keeps the strategy's resting
+    # reduce-only take-profit orders. Only exposure-adding maker orders
+    # are filtered out.
+    decision.bid = maker_order_for_current_mode(decision.bid)
+    decision.ask = maker_order_for_current_mode(decision.ask)
     apply_side(m, m.bid_resting, decision.bid, "bid")
     apply_side(m, m.ask_resting, decision.ask, "ask")
 
@@ -700,8 +813,8 @@ def _close_and_verify_position(m: MarketState) -> bool:
     return False
 
 
-def _verified_emergency_cleanup(markets: list) -> bool:
-    logger.warning(f"Emergency cleanup started ({_shutdown_reason or 'shutdown'})")
+def _verified_emergency_cleanup(markets: list, reason: str = None) -> bool:
+    logger.warning(f"Emergency cleanup started ({reason or _shutdown_reason or 'shutdown'})")
     cancelled = {}
     for m in markets:
         cancelled[m.product_id] = _cancel_and_verify_all_orders(m)
@@ -719,6 +832,92 @@ def _verified_emergency_cleanup(markets: list) -> bool:
         final_orders_clear = _cancel_and_verify_all_orders(m) and final_orders_clear
 
     return positions_flat and final_orders_clear
+
+
+def _start_stop_loss_cooldown(markets: list, trigger) -> bool:
+    global _stop_loss_active, _stop_loss_cooldown_until
+
+    m, position, entry_price, stop_price, exit_price = trigger
+    _stop_loss_active = True
+    logger.warning(
+        f"[{m.name}] STOP LOSS triggered: position={position:.6f} "
+        f"first_entry={entry_price:.{m.price_decimals}f} "
+        f"stop={stop_price:.{m.price_decimals}f} "
+        f"executable_exit={exit_price:.{m.price_decimals}f}"
+    )
+
+    if not _verified_emergency_cleanup(markets, reason=f"[{m.name}] stop loss"):
+        _request_shutdown(f"[{m.name}] stop-loss cleanup could not be verified")
+        return False
+
+    for market in markets:
+        market.set_verified_flat()
+
+    _stop_loss_cooldown_until = time.monotonic() + config.STOP_LOSS_COOLDOWN_SEC
+    logger.warning(
+        f"Stop-loss cleanup verified; all trading paused for "
+        f"{config.STOP_LOSS_COOLDOWN_SEC:.0f}s"
+    )
+    return True
+
+
+def _finish_stop_loss_cooldown(markets: list, listener: NadoListener) -> bool:
+    global _stop_loss_active, _stop_loss_cooldown_until
+
+    while not _shutdown_requested:
+        remaining = _stop_loss_cooldown_until - time.monotonic()
+        if remaining <= 0:
+            break
+        listener.wait_for_update(min(1.0, remaining))
+
+    if _shutdown_requested:
+        return False
+
+    pending_fills = listener.get_new_fills()
+    for f in pending_fills:
+        logger.info(
+            f"FILL during stop-loss cleanup/cooldown: "
+            f"{'BUY' if f['is_bid'] else 'SELL'} {f['size']} @ {f['price']} "
+            f"product={f['product_id']} fee={f['fee']} taker={f['is_taker']}"
+        )
+
+    for m in markets:
+        position = None
+        for attempt in range(1, config.SHUTDOWN_MAX_ATTEMPTS + 1):
+            _wait_for_rate_limit_pause()
+            try:
+                position = client.get_position_size(m.product_id)
+                break
+            except Exception as e:
+                if _is_rate_limit_error(e):
+                    _pause_for_rate_limit(e)
+                else:
+                    logger.warning(
+                        f"[{m.name}] post-cooldown position refresh attempt {attempt} FAILED: {e}"
+                    )
+                time.sleep(config.SHUTDOWN_RETRY_SEC)
+
+        if position is None or abs(position) >= 1e-9:
+            logger.critical(
+                f"[{m.name}] cannot resume after stop-loss cooldown: "
+                f"position is {'unknown' if position is None else position}"
+            )
+            _request_shutdown(f"[{m.name}] post-stop-loss position was not verified flat")
+            return False
+
+        m.set_verified_flat()
+        try:
+            market_price = client.get_market_price(m.product_id)
+            bid_x18 = market_price.bid_x18 if hasattr(market_price, "bid_x18") else market_price["bid_x18"]
+            ask_x18 = market_price.ask_x18 if hasattr(market_price, "ask_x18") else market_price["ask_x18"]
+            listener.seed_from_rest(m.product_id, float(bid_x18) / 1e18, float(ask_x18) / 1e18)
+        except Exception as e:
+            logger.warning(f"[{m.name}] post-cooldown BBO refresh failed: {e}")
+
+    _stop_loss_cooldown_until = 0.0
+    _stop_loss_active = False
+    logger.warning("Stop-loss cooldown complete; normal trading resumed")
+    return True
 
 
 def main():
@@ -768,11 +967,35 @@ def main():
 
     logger.info(f"Trading {len(markets)} market(s): {', '.join(m.name for m in markets)}")
     for m in markets:
-        logger.info(f"  [{m.name}] notional_ceiling=${m.max_notional_usd:.2f} taker_max_notional=${m.taker_max_notional_usd:.2f} "
+        logger.info(f"  [{m.name}] position_notional_ceiling=${m.max_notional_usd:.2f} "
+                    f"taker_order_range=${m.taker_min_notional_usd:.2f}-${m.taker_max_notional_usd:.2f} "
                     f"leverage={m.leverage}x (margin not auto-enforced - see config.py)")
+    logger.info(
+        f"Maker entries {'ENABLED' if config.MAKER_ENTRY_ENABLED else 'DISABLED'}; "
+        "reduce-only maker exits ENABLED"
+    )
     if config.TAKER_ENABLED:
         logger.info(f"Taker ENABLED: required_edge={config.TAKER_REQUIRED_EDGE_BPS}bps "
                     f"full_size_edge={config.TAKER_FULL_SIZE_EDGE_BPS}bps")
+
+    if not config.MAKER_ENTRY_ENABLED:
+        # IOC taker orders cannot rest. Start taker-only mode only after
+        # confirming no quotes from an earlier maker run remain open.
+        for m in markets:
+            try:
+                open_orders = client.get_open_orders(m.product_id)
+            except Exception as e:
+                logger.critical(
+                    f"[{m.name}] cannot verify maker orders are clear before taker-only startup: {e}"
+                )
+                return
+            if open_orders:
+                logger.warning(
+                    f"[{m.name}] found {len(open_orders)} open order(s) from an earlier run; cancelling them"
+                )
+                if not _cancel_and_verify_all_orders(m):
+                    logger.critical(f"[{m.name}] could not verify all maker orders cancelled; refusing to trade")
+                    return
 
     subaccount_hex = client.get_subaccount_hex()
     update_event = threading.Event()
@@ -815,6 +1038,14 @@ def main():
                 continue
 
             process_new_fills(listener, markets_by_product)
+            stop_loss_trigger = _triggered_stop_loss(markets, listener)
+            if stop_loss_trigger is not None:
+                if not _start_stop_loss_cooldown(markets, stop_loss_trigger):
+                    break
+                if not _finish_stop_loss_cooldown(markets, listener):
+                    break
+                continue
+
             for m in markets:
                 if m.kill_switch.is_latched:
                     _request_shutdown(f"[{m.name}] kill switch: {m.kill_switch.latch_reason}")

@@ -7,15 +7,14 @@ source, not from memory.
 Fires a single IOC (immediate-or-cancel) order when the one-sided edge
 - fair value vs the venue's own real best bid/ask, NOT the mid-based
 edge the maker strategy uses - clears a threshold. This is genuinely
-opportunistic, spread-crossing behavior that runs on top of (not
-instead of) the maker's resting quotes.
+opportunistic, spread-crossing behavior and can run either alongside
+maker entries or by itself when maker entry mode is disabled.
 
 STATUS / WARNING: in the real production config this was ported from,
 `taker.enabled` was false and `max_taker_notional` was 0.0 - this
-strategy has NO live track record behind it, unlike the maker matrix.
-config.TAKER_ENABLED defaults to False for exactly this reason -
-evaluate it deliberately (in isolation, with its own small size)
-before trusting it.
+strategy began with NO live track record behind it, unlike the maker
+matrix. It should be evaluated deliberately, in isolation and with
+its own small size, before trusting it with larger exposure.
 
 DECIBEL-SPECIFIC WARNING: every fire here is its own on-chain
 transaction - real gas cost, and it counts against your API rate
@@ -173,17 +172,21 @@ def decide_taker(
     if depth_size < lot_size:
         return None, 0.0, 0.0
 
-    projected_notional = projected_position * limit_price
+    # A marketable sell can execute above its lower limit price. Size
+    # against the current best bid in that case so its expected fill
+    # notional and resulting exposure do not exceed the configured cap.
+    sizing_price = limit_price if is_buy else max(limit_price, best_bid)
+    projected_notional = projected_position * sizing_price
     if is_buy:
         position_headroom_notional = max_position_notional - projected_notional
     else:
         position_headroom_notional = max_position_notional + projected_notional
-    position_headroom = position_headroom_notional / limit_price
+    position_headroom = position_headroom_notional / sizing_price
     if position_headroom < lot_size:
         return None, 0.0, 0.0
 
     minimum_size = ceil_to_step(min_notional_usd / limit_price, lot_size)
-    maximum_size = floor_to_step(max_taker_notional / limit_price, lot_size)
+    maximum_size = floor_to_step(max_taker_notional / sizing_price, lot_size)
     if minimum_size < lot_size or maximum_size < minimum_size:
         return None, 0.0, 0.0
 
@@ -192,7 +195,7 @@ def decide_taker(
     )
     target_size = max(
         minimum_size,
-        floor_to_step(target_notional / limit_price, lot_size),
+        floor_to_step(target_notional / sizing_price, lot_size),
     )
     available_size = min(
         maximum_size,

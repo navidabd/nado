@@ -568,6 +568,11 @@ def cap_entry_to_position_headroom(order: Optional[Order], current_position_noti
         capped_size = (capped_size // lot_size) * lot_size  # floor to a valid lot, never round up past headroom
     if capped_size <= 0:
         return None
+    # The headroom cap can shrink an otherwise-valid entry below the
+    # venue's minimum notional.  Do not submit that remainder: rounding
+    # it up would breach the configured position ceiling.
+    if order.price * capped_size < config.MIN_NOTIONAL_USD:
+        return None
     return Order(order.is_buy, order.price, capped_size, order.reduce_only)
 
 
