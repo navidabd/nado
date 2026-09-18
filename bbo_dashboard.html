@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PUMP · Fair-price observer</title>
+<style>
+:root {color-scheme:dark;--bg:#0b1019;--panel:#121b29;--border:#243248;--text:#e6edf7;--muted:#93a4bc;--accent:#77abff}
+* {box-sizing:border-box}
+body {margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}
+main {max-width:1600px;margin:auto;padding:22px}
+header {display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+h1 {font-size:22px;font-weight:600;margin:0 0 5px}
+.muted {color:var(--muted)}
+#status {border:1px solid var(--border);border-radius:20px;padding:7px 12px}
+.toolbar,.legend {display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:18px}
+button,input,select {font:inherit;border:1px solid var(--border);border-radius:7px;background:var(--panel);color:var(--text);padding:8px 11px}
+button {cursor:pointer}
+button:hover {border-color:var(--accent)}
+button.active {background:#213d65;border-color:var(--accent)}
+input[type=checkbox] {accent-color:var(--accent);padding:0;width:16px;height:16px}
+input[type=datetime-local] {min-width:205px}
+.legend {gap:14px}
+.legend label {display:flex;align-items:center;gap:8px;cursor:pointer;padding:9px 11px;border:1px solid var(--border);border-radius:7px;background:var(--panel)}
+.dot {width:9px;height:9px;border-radius:50%}
+.value {font:13px ui-monospace,monospace;min-width:80px}
+.chart {position:relative;margin-top:17px;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--panel)}
+canvas {display:block;width:100%;height:520px;touch-action:none;cursor:crosshair}
+#tooltip,#distanceTooltip {position:absolute;pointer-events:none;display:none;background:#0a1221ee;border:1px solid #41536e;border-radius:7px;padding:10px 12px;white-space:nowrap;font-size:12px;line-height:1.7;z-index:2}
+#tooltip strong,#distanceTooltip strong {font-weight:500}
+#distanceChart {height:230px}
+.distance-controls {gap:14px}
+.distance-controls label {display:flex;align-items:center;gap:7px}
+#distanceValue {font:600 18px ui-monospace,monospace;color:var(--accent)}
+.foot {display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:10px 0}
+.notice {font-size:12px;color:var(--muted);line-height:1.7;margin-top:15px}
+#message {color:#ffc777;min-height:20px;margin-top:10px}
+@media(max-width:650px) {main{padding:12px}canvas{height:420px}.value{min-width:66px}.legend{gap:7px}.legend label{font-size:12px;padding:7px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><h1>PUMP · Fair-price observer</h1><div class="muted">Nado BBO history · separate, read-only observer · all times UTC</div></div>
+  <div id="status">Loading history…</div>
+</header>
+<div class="toolbar">
+  <button data-window="300000">5m</button><button data-window="900000">15m</button>
+  <button data-window="3600000" class="active">1h</button><button data-window="21600000">6h</button>
+  <button data-window="86400000">1d</button><button id="all">All history</button>
+  <button id="live" class="active">● Live</button>
+  <button id="back" aria-label="Scroll backward">←</button><button id="forward" aria-label="Scroll forward">→</button>
+  <button id="zoomIn" aria-label="Zoom in">＋</button><button id="zoomOut" aria-label="Zoom out">−</button>
+</div>
+<div class="toolbar">
+  <label>From <input id="from" type="datetime-local" step="1" aria-label="Start time in UTC"></label>
+  <label>To <input id="to" type="datetime-local" step="1" aria-label="End time in UTC"></label>
+  <button id="apply">View UTC range</button>
+  <span class="muted" id="coverage">Waiting for saved BBO…</span>
+</div>
+<div class="legend">
+  <label><input type="checkbox" data-series="mid" checked><span class="dot" style="background:#b7c2d4"></span>Mid <span class="value" id="value-mid">—</span></label>
+  <label><input type="checkbox" data-series="current" checked><span class="dot" style="background:#56d8ad"></span>EMA 1 / 10 / 60s <span class="value" id="value-current">—</span></label>
+  <label><input type="checkbox" data-series="slow" checked><span class="dot" style="background:#77abff"></span>EMA 10 / 100 / 600s <span class="value" id="value-slow">—</span></label>
+  <label><input type="checkbox" data-series="long" checked><span class="dot" style="background:#ffb86b"></span>EMA 60 / 600 / 3600s <span class="value" id="value-long">—</span></label>
+</div>
+<div class="chart"><canvas id="chart" aria-label="Scrollable historical mid-price and EMA chart"></canvas><div id="tooltip"></div></div>
+<div class="foot"><span>Drag to scroll · wheel to zoom around your pointer · double-click to return live</span><span id="resolution">Saved at up to 1 point/second</span></div>
+<div class="toolbar distance-controls">
+  <strong>Bps distance</strong>
+  <label>A <select id="distanceA" aria-label="First line for bps distance">
+    <option value="mid">Mid price</option><option value="current">EMA 1 / 10 / 60s</option>
+    <option value="slow" selected>EMA 10 / 100 / 600s</option><option value="long">EMA 60 / 600 / 3600s</option>
+  </select></label>
+  <label>relative to B <select id="distanceB" aria-label="Reference line for bps distance">
+    <option value="mid" selected>Mid price</option><option value="current">EMA 1 / 10 / 60s</option>
+    <option value="slow">EMA 10 / 100 / 600s</option><option value="long">EMA 60 / 600 / 3600s</option>
+  </select></label>
+  <span id="distanceValue">—</span><span class="muted">latest recorded</span>
+</div>
+<div class="chart"><canvas id="distanceChart" aria-label="Signed bps distance oscillator sharing the price chart time range"></canvas><div id="distanceTooltip"></div></div>
+<div class="foot"><span>(A − B) / B × 10,000 · positive: A above B · negative: A below B</span><span>Same time range · drag/zoom either panel</span></div>
+<div id="message" role="status"></div>
+<div class="notice">Each EMA line blends three <strong>second-based half-lives</strong> with weights 50% / 33% / 17%. EMA calculations process every logged observation; chart storage keeps the last one per second. These are reconstructed <strong>core EMA</strong> lines, not the bot’s exact live fair price: no Binance whisper adjustment, and the source is cycle-sampled rather than every tick. Unavailable quotes or gaps over 10 seconds break the lines and re-seed the EMAs. After a restart/gap, longer EMAs need warm-up. History is saved by this dashboard while it runs; existing BBO chunks rotate independently.</div>
+</main>
+<script>
+'use strict';
+const canvas = document.getElementById('chart'), ctx = canvas.getContext('2d');
+const tooltip = document.getElementById('tooltip');
+const distanceCanvas = document.getElementById('distanceChart'), distanceCtx = distanceCanvas.getContext('2d');
+const distanceTooltip = document.getElementById('distanceTooltip');
+const series = [
+  {key:'mid', name:'Mid', color:'#b7c2d4'},
+  {key:'current', name:'EMA 1 / 10 / 60s', color:'#56d8ad'},
+  {key:'slow', name:'EMA 10 / 100 / 600s', color:'#77abff'},
+  {key:'long', name:'EMA 60 / 600 / 3600s', color:'#ffb86b'}
+];
+const enabled = Object.fromEntries(series.map(s => [s.key, true]));
+const seriesByKey = Object.fromEntries(series.map(s => [s.key, s]));
+let distancePair = {a:'slow', b:'mid'}, distanceSize = {w:1000,h:230}, distanceBounds = null;
+let points = [], status = null, live = true, span = 3600000;
+let start = Date.now() - span, end = Date.now(), size = {w:1000,h:520};
+let rangeVersion = 0, fetchNumber = 0, activeRequest = null, loadTimer = null;
+let hover = null, drag = null, bounds = null, requestBusy = false;
+const $ = id => document.getElementById(id);
+const price = value => Number.isFinite(value) ? value.toFixed(7) : '—';
+const utc = ms => new Date(ms).toISOString().replace('T',' ').slice(0,19) + ' UTC';
+const inputTime = ms => new Date(ms).toISOString().slice(0,19);
+const parseTime = value => value ? Date.parse(value + 'Z') : NaN;
+const bps = value => Number.isFinite(value) ? (value > 0 ? '+' : '') + (Math.abs(value) < 0.005 ? 0 : value).toFixed(2) : '—';
+function bpsDistance(point, a = distancePair.a, b = distancePair.b) {
+  if (!point || !Number.isFinite(point[a]) || !Number.isFinite(point[b]) || point[b] <= 0) return NaN;
+  return (point[a] - point[b]) / point[b] * 10000;
+}
+
+try {
+  const saved = JSON.parse(localStorage.getItem('pump-ema-distance') || '{}');
+  if (series.some(s => s.key === saved.a) && series.some(s => s.key === saved.b)) distancePair = saved;
+} catch (_) {}
+$('distanceA').value = distancePair.a; $('distanceB').value = distancePair.b;
+function updateDistanceValue() {
+  $('distanceValue').textContent = bps(bpsDistance(status && status.latest)) + ' bps';
+}
+for (const id of ['distanceA','distanceB']) $(id).addEventListener('change', () => {
+  distancePair = {a:$('distanceA').value, b:$('distanceB').value};
+  try {localStorage.setItem('pump-ema-distance', JSON.stringify(distancePair));} catch (_) {}
+  updateDistanceValue(); draw();
+  // Re-select ratio extrema for this pair in wide, downsampled history views.
+  rangeVersion++; queueLoad();
+});
+
+try {
+  const saved = JSON.parse(localStorage.getItem('pump-ema-visible') || '{}');
+  for (const s of series) if (typeof saved[s.key] === 'boolean') enabled[s.key] = saved[s.key];
+} catch (_) {}
+for (const box of document.querySelectorAll('[data-series]')) {
+  box.checked = enabled[box.dataset.series];
+  box.addEventListener('change', () => {
+    enabled[box.dataset.series] = box.checked;
+    try { localStorage.setItem('pump-ema-visible', JSON.stringify(enabled)); } catch (_) {}
+    draw();
+  });
+}
+
+function updateInputs() {
+  // Don't overwrite a time the user is currently entering during live refresh.
+  if (document.activeElement !== $('from')) $('from').value = inputTime(start);
+  if (document.activeElement !== $('to')) $('to').value = inputTime(end);
+}
+function setLive(value) {
+  live = value;
+  $('live').classList.toggle('active', live);
+}
+function changeRange(a, b, follow = false) {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return;
+  span = Math.max(10000, b - a);
+  b = a + span;
+  if (status && status.first_ms !== null) {
+    const minimum = status.first_ms, maximum = status.last_ms + 1000;
+    if (span <= maximum - minimum) {
+      a = Math.max(minimum, Math.min(a, maximum - span));
+      b = a + span;
+    }
+  }
+  start = a; end = b;
+  setLive(follow); rangeVersion++;
+  updateInputs(); draw(); queueLoad();
+}
+function queueLoad() {
+  clearTimeout(loadTimer);
+  loadTimer = setTimeout(loadHistory, 120);
+}
+async function getJSON(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) throw new Error('Dashboard request failed (' + response.status + ')');
+  return response.json();
+}
+async function loadHistory() {
+  if (activeRequest) activeRequest.abort();
+  const controller = new AbortController(); activeRequest = controller;
+  const number = ++fetchNumber, version = rangeVersion;
+  requestBusy = true;
+  try {
+    const data = await getJSON(`/api/history?start=${Math.floor(start)}&end=${Math.ceil(end)}&limit=2500&a=${distancePair.a}&b=${distancePair.b}`, {signal:controller.signal});
+    if (number !== fetchNumber || version !== rangeVersion) return;
+    points = data.points;
+    $('resolution').textContent = data.downsampled
+      ? `${points.length.toLocaleString()} overview points · price and bps extrema preserved · zoom for 1s history`
+      : `${points.length.toLocaleString()} points · last recorded observation per second`;
+    $('message').textContent = points.length ? '' : 'No recorded BBO in this time range. History gaps are not invented.';
+    draw();
+  } catch (error) {
+    if (error.name !== 'AbortError' && number === fetchNumber) $('message').textContent = error.message;
+  } finally {
+    if (number === fetchNumber) {requestBusy = false; activeRequest = null;}
+  }
+}
+async function tick() {
+  try {
+    status = await getJSON('/api/status');
+    const age = status.last_ms === null ? null : (Date.now() - status.last_ms) / 1000;
+    $('status').textContent = status.error ? 'Collector error' : status.last_ms === null
+      ? status.phase : age > 5 ? `BBO paused · ${Math.floor(age)}s old` : '● BBO current';
+    $('coverage').textContent = status.first_ms === null ? 'Waiting for saved BBO…'
+      : `Saved: ${utc(status.first_ms)} → ${utc(status.last_ms)}`;
+    if (status.error) $('message').textContent = status.error;
+    if (status.latest) for (const s of series) $('value-' + s.key).textContent = price(status.latest[s.key]);
+    updateDistanceValue();
+    if (live && status.last_ms !== null) {
+      end = status.last_ms + 1000; start = end - span;
+      updateInputs();
+      // One outstanding history request at a time during ordinary live refresh.
+      if (!requestBusy) await loadHistory();
+    }
+  } catch (error) {
+    $('status').textContent = 'Dashboard disconnected';
+    $('message').textContent = error.message + ' · retrying automatically';
+  } finally {setTimeout(tick, 1000);}
+}
+
+function resize() {
+  const rect = canvas.getBoundingClientRect(), ratio = window.devicePixelRatio || 1;
+  size = {w:rect.width,h:rect.height};
+  canvas.width = Math.round(size.w * ratio); canvas.height = Math.round(size.h * ratio);
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  const distanceRect = distanceCanvas.getBoundingClientRect();
+  distanceSize = {w:distanceRect.width,h:distanceRect.height};
+  distanceCanvas.width = Math.round(distanceSize.w * ratio); distanceCanvas.height = Math.round(distanceSize.h * ratio);
+  distanceCtx.setTransform(ratio,0,0,ratio,0,0); draw();
+}
+function nearestPoint(visible, target) {
+  if (!visible.length) return null;
+  let low=0,high=visible.length;
+  while(low<high) {const middle=(low+high)>>1;if(visible[middle].t<target)low=middle+1;else high=middle;}
+  const a=visible[Math.max(0,low-1)],b=visible[Math.min(visible.length-1,low)];
+  return Math.abs(a.t-target)<Math.abs(b.t-target)?a:b;
+}
+function crosshair(context, x, top, bottom) {
+  context.strokeStyle='#90a3bf';context.setLineDash([3,4]);context.beginPath();
+  context.moveTo(x,top);context.lineTo(x,bottom);context.stroke();context.setLineDash([]);
+}
+function placeTooltip(element, w, h) {
+  element.style.display='block';
+  element.style.left=Math.max(5,Math.min(w-element.offsetWidth-5,hover.x+14))+'px';
+  element.style.top=Math.max(5,Math.min(h-element.offsetHeight-5,hover.y+14))+'px';
+}
+function timeLabel(t) {
+  const date = new Date(t);
+  return end-start>=86400000 ? date.toISOString().slice(5,16).replace('T',' ')
+    : date.toISOString().slice(11,end-start<900000?19:16);
+}
+function drawDistance(visible) {
+  const {w,h} = distanceSize, left=16,right=w-92,top=20,bottom=h-34;
+  distanceCtx.clearRect(0,0,w,h);distanceTooltip.style.display='none';
+  const values=visible.map(p=>({point:p,value:bpsDistance(p)})).filter(p=>Number.isFinite(p.value));
+  if (!values.length) {
+    distanceCtx.fillStyle='#93a4bc';distanceCtx.font='13px system-ui';distanceCtx.textAlign='center';
+    distanceCtx.fillText('Waiting for recorded bps distance in this range…',w/2,h/2);
+    distanceBounds=null;return;
+  }
+  let peak=0;for(const p of values)peak=Math.max(peak,Math.abs(p.value));
+  const extent=Math.max(1,peak*1.12),x=t=>left+(t-start)/(end-start)*(right-left);
+  const y=value=>bottom-(value+extent)/(2*extent)*(bottom-top);
+  distanceBounds={left,right,top,bottom};
+  distanceCtx.font='11px ui-monospace,monospace';distanceCtx.lineWidth=1;
+  for(let i=0;i<=4;i++) {
+    const value=extent*(1-i/2),yy=y(value);
+    distanceCtx.strokeStyle=i===2?'#617894':'#233146';distanceCtx.beginPath();
+    distanceCtx.moveTo(left,yy);distanceCtx.lineTo(right,yy);distanceCtx.stroke();
+    distanceCtx.fillStyle='#93a4bc';distanceCtx.textAlign='left';distanceCtx.fillText(bps(value),right+10,yy+4);
+  }
+  for(let i=0;i<=5;i++) {
+    const t=start+(end-start)*i/5,xx=x(t);
+    distanceCtx.strokeStyle='#1d293b';distanceCtx.beginPath();distanceCtx.moveTo(xx,top);distanceCtx.lineTo(xx,bottom);distanceCtx.stroke();
+    distanceCtx.fillStyle='#93a4bc';distanceCtx.textAlign=i===0?'left':i===5?'right':'center';distanceCtx.fillText(timeLabel(t),xx,h-12);
+  }
+  distanceCtx.save();distanceCtx.beginPath();distanceCtx.rect(left,top,right-left,bottom-top);distanceCtx.clip();
+  distanceCtx.strokeStyle='#77abff';distanceCtx.lineWidth=1.8;distanceCtx.beginPath();
+  let previous=null;
+  for(const p of values) {
+    if(!previous||previous.point.segment!==p.point.segment)distanceCtx.moveTo(x(p.point.t),y(p.value));
+    else distanceCtx.lineTo(x(p.point.t),y(p.value));
+    previous=p;
+  }
+  distanceCtx.stroke();
+  if(values.length===1) {distanceCtx.fillStyle='#77abff';distanceCtx.beginPath();distanceCtx.arc(x(values[0].point.t),y(values[0].value),2.5,0,Math.PI*2);distanceCtx.fill();}
+  if(hover&&!drag&&hover.time>=start&&hover.time<=end) {
+    const p=nearestPoint(values.map(p=>p.point),hover.time),value=bpsDistance(p),xx=x(p.t);
+    crosshair(distanceCtx,xx,top,bottom);
+    distanceCtx.fillStyle='#77abff';distanceCtx.beginPath();distanceCtx.arc(xx,y(value),3,0,Math.PI*2);distanceCtx.fill();
+    if(hover.source==='distanceChart') {
+      distanceTooltip.replaceChildren();
+      const stamp=document.createElement('strong');stamp.textContent=utc(p.t);distanceTooltip.append(stamp);
+      for(const text of [`A: ${seriesByKey[distancePair.a].name}   ${price(p[distancePair.a])}`,
+                         `B: ${seriesByKey[distancePair.b].name}   ${price(p[distancePair.b])}`,
+                         `Distance: ${bps(value)} bps`]) {
+        const row=document.createElement('div');row.textContent=text;distanceTooltip.append(row);
+      }
+      placeTooltip(distanceTooltip,w,h);
+    }
+  }
+  distanceCtx.restore();
+}
+function draw() {
+  const {w,h} = size, left = 16, right = w - 92, top = 22, bottom = h - 40;
+  ctx.clearRect(0,0,w,h); tooltip.style.display = 'none';
+  const visible = points.filter(p => p.t >= start && p.t <= end);
+  drawDistance(visible);
+  const selected = series.filter(s => enabled[s.key]);
+  let lo = Infinity, hi = -Infinity;
+  for (const p of visible) for (const s of selected) {lo = Math.min(lo,p[s.key]);hi = Math.max(hi,p[s.key]);}
+  if (!Number.isFinite(lo)) {
+    ctx.fillStyle = '#93a4bc';ctx.font = '14px system-ui';ctx.textAlign = 'center';
+    ctx.fillText(selected.length ? 'Waiting for recorded prices in this range…' : 'Check a line above to show it.',w/2,h/2);
+    bounds = null; return;
+  }
+  const pad = Math.max((hi-lo)*0.09, hi*0.00003);lo-=pad;hi+=pad;
+  const x = t => left + (t-start)/(end-start)*(right-left);
+  const y = value => bottom - (value-lo)/(hi-lo)*(bottom-top);
+  bounds = {left,right,top,bottom,lo,hi};
+  ctx.font = '11px ui-monospace,monospace';ctx.lineWidth=1;
+  for(let i=0;i<=5;i++) {
+    const yy = top+(bottom-top)*i/5;
+    ctx.strokeStyle='#233146';ctx.beginPath();ctx.moveTo(left,yy);ctx.lineTo(right,yy);ctx.stroke();
+    ctx.fillStyle='#93a4bc';ctx.textAlign='left';ctx.fillText(price(hi-(hi-lo)*i/5),right+10,yy+4);
+  }
+  for(let i=0;i<=5;i++) {
+    const t = start+(end-start)*i/5, xx=x(t);
+    ctx.strokeStyle='#1d293b';ctx.beginPath();ctx.moveTo(xx,top);ctx.lineTo(xx,bottom);ctx.stroke();
+    ctx.fillStyle='#93a4bc';ctx.textAlign=i===0?'left':i===5?'right':'center';ctx.fillText(timeLabel(t),xx,h-16);
+  }
+  ctx.save();ctx.beginPath();ctx.rect(left,top,right-left,bottom-top);ctx.clip();
+  for (const s of selected) {
+    ctx.strokeStyle=s.color;ctx.lineWidth=s.key==='mid'?1.1:1.8;ctx.beginPath();
+    let previous=null;
+    for(const p of visible) {
+      if (!previous || previous.segment!==p.segment) ctx.moveTo(x(p.t),y(p[s.key]));
+      else ctx.lineTo(x(p.t),y(p[s.key]));
+      previous=p;
+    }
+    ctx.stroke();
+    if(visible.length===1) {ctx.fillStyle=s.color;ctx.beginPath();ctx.arc(x(visible[0].t),y(visible[0][s.key]),2.5,0,Math.PI*2);ctx.fill();}
+  }
+  if (hover && !drag && hover.time>=start && hover.time<=end) {
+    const p=nearestPoint(visible,hover.time),xx=x(p.t);
+    crosshair(ctx,xx,top,bottom);
+    tooltip.replaceChildren();
+    const stamp=document.createElement('strong');stamp.textContent=utc(p.t);tooltip.append(stamp);
+    for(const s of selected) {
+      const row=document.createElement('div');row.style.color=s.color;row.textContent=s.name+'   '+price(p[s.key]);tooltip.append(row);
+      ctx.fillStyle=s.color;ctx.beginPath();ctx.arc(xx,y(p[s.key]),3,0,Math.PI*2);ctx.fill();
+    }
+    if(hover.source==='chart') placeTooltip(tooltip,w,h);
+  }
+  ctx.restore();
+}
+
+for (const button of document.querySelectorAll('[data-window]')) button.addEventListener('click',()=>{
+  document.querySelectorAll('[data-window]').forEach(b=>b.classList.toggle('active',b===button));
+  const b=status&&status.last_ms!==null?status.last_ms+1000:Date.now();
+  changeRange(b-Number(button.dataset.window),b,true);
+});
+$('live').addEventListener('click',()=>{
+  if(live){setLive(false);return;}
+  const b=status&&status.last_ms!==null?status.last_ms+1000:Date.now();changeRange(b-span,b,true);
+});
+$('all').addEventListener('click',()=>{
+  if(status&&status.first_ms!==null) changeRange(status.first_ms,status.last_ms+1000,false);
+});
+$('apply').addEventListener('click',()=>{
+  const a=parseTime($('from').value),b=parseTime($('to').value);
+  if(!Number.isFinite(a)||!Number.isFinite(b)||a>=b){$('message').textContent='Enter a valid UTC start and end, with start before end.';return;}
+  changeRange(a,b,false);
+});
+function pan(fraction) {changeRange(start+span*fraction,end+span*fraction,false);}
+function zoom(factor,anchor=0.5) {
+  const target=start+span*anchor,newSpan=Math.max(10000,Math.min(366*86400000,span*factor));
+  changeRange(target-newSpan*anchor,target+newSpan*(1-anchor),false);
+}
+$('back').addEventListener('click',()=>pan(-0.5));$('forward').addEventListener('click',()=>pan(0.5));
+$('zoomIn').addEventListener('click',()=>zoom(0.5));$('zoomOut').addEventListener('click',()=>zoom(2));
+function bindChartInteractions(element,getBounds) {
+  element.addEventListener('wheel',event=>{
+    event.preventDefault();const area=getBounds();if(!area)return;
+    const x=event.clientX-element.getBoundingClientRect().left;
+    zoom(Math.exp(Math.max(-0.6,Math.min(0.6,event.deltaY*0.002))),Math.max(0,Math.min(1,(x-area.left)/(area.right-area.left))));
+  },{passive:false});
+  element.addEventListener('pointerdown',event=>{
+    const area=getBounds();if(!area||event.button!==0)return;
+    element.setPointerCapture(event.pointerId);setLive(false);
+    drag={x:event.clientX,start,end,width:area.right-area.left};element.style.cursor='grabbing';
+  });
+  element.addEventListener('pointermove',event=>{
+    const rect=element.getBoundingClientRect(),area=getBounds();
+    const x=event.clientX-rect.left,y=event.clientY-rect.top;
+    hover=area&&x>=area.left&&x<=area.right&&y>=area.top&&y<=area.bottom
+      ? {x,y,time:start+(x-area.left)/(area.right-area.left)*(end-start),source:element.id} : null;
+    if(drag) {
+      const delta=-(event.clientX-drag.x)/drag.width*(drag.end-drag.start);
+      changeRange(drag.start+delta,drag.end+delta,false);
+    } else draw();
+  });
+  function endDrag() {drag=null;element.style.cursor='crosshair';draw();}
+  element.addEventListener('pointerup',endDrag);element.addEventListener('pointercancel',endDrag);
+  element.addEventListener('pointerleave',()=>{hover=null;if(!drag)draw();});
+  element.addEventListener('dblclick',()=>{const b=status&&status.last_ms!==null?status.last_ms+1000:Date.now();changeRange(b-span,b,true);});
+}
+bindChartInteractions(canvas,()=>bounds);
+bindChartInteractions(distanceCanvas,()=>distanceBounds);
+new ResizeObserver(resize).observe(canvas);
+new ResizeObserver(resize).observe(distanceCanvas);
+updateInputs();resize();tick();
+</script>
+</body>
+</html>

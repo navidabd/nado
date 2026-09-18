@@ -29,6 +29,8 @@ each one is now atomic in itself rather than a manual two-step).
 
 from decimal import Decimal
 
+import requests
+
 from nado_protocol.client import create_nado_client, NadoClientMode
 from nado_protocol.engine_client.types.execute import (
     PlaceOrderParams, OrderParams, CancelOrdersParams, CancelAndPlaceParams,
@@ -44,6 +46,12 @@ import config
 
 X18 = 10 ** 18
 _client = None
+
+
+def _require_trading_enabled():
+    """Final execution barrier, before SDK initialization/signing/submission."""
+    if config.TRADING_ENABLED is not True:
+        raise RuntimeError("TRADING_ENABLED is off: all order actions are disabled")
 
 
 def get_client():
@@ -106,6 +114,52 @@ def get_position_size(product_id: int) -> float:
     return float(amount) / X18
 
 
+def _entry_first_fill_price(data, product_id, digest, side, subaccount):
+    """Extract the actual first execution, not an IOC limit or order VWAP.
+
+    Refuse an incomplete history page unless it contains the provable first
+    match (cumulative base == this match's base), starting from flat.
+    Archive quote_filled includes charged fees; add them back for price.
+    """
+    for match in data["matches"]:
+        if match.get("digest") != digest:
+            continue
+        order = match["order"]
+        pre = match["pre_balance"]["base"]["perp"]
+        base = Decimal(match["base_filled"])
+        if (order["sender"].lower() != subaccount.lower()
+                or int(pre["product_id"]) != product_id
+                or int(pre["balance"]["amount"]) != 0
+                or base == 0 or (1 if base > 0 else -1) != side
+                or Decimal(match["cumulative_base_filled"]) != base):
+            continue
+        quote = (Decimal(match["quote_filled"]) + Decimal(match["fee"])
+                 + Decimal(match.get("builder_fee", "0")))
+        price = -quote / base
+        if price.is_finite() and price > 0:
+            return float(price)
+    return None
+
+
+def get_entry_first_fill_price(product_id: int, digest: str, side: int):
+    """One read-only, bounded lookup for a delayed/missing entry fill.
+
+    Matches has no digest request filter, so request this subaccount/product
+    only and select the exact digest locally. No pagination or HTTP retries.
+    Keep the raw response: the installed SDK discards pre_balance metadata.
+    """
+    subaccount = get_subaccount_hex()
+    endpoint = get_client().context.indexer_client.url
+    response = requests.post(
+        endpoint,
+        json={"matches": {"subaccounts": [subaccount], "product_ids": [product_id],
+                          "isolated": False, "limit": 100}},
+        headers={"Accept-Encoding": "gzip"}, timeout=(1.0, 2.0),
+    )
+    response.raise_for_status()
+    return _entry_first_fill_price(response.json(), product_id, digest, side, subaccount)
+
+
 def _snap_to_increment(value: float, increment_x18) -> int:
     """Returns a valid x18 integer for a price or size, snapped to the
     nearest multiple of the market's increment. See module docstring
@@ -148,6 +202,7 @@ def place_order(product_id: int, price: float, size: float, is_buy: bool,
     resting, apply_side in main.py switches to cancel_and_place
     instead. spot_leverage is deliberately omitted - see module
     docstring, point 1."""
+    _require_trading_enabled()
     client = get_client()
     order = _build_order(product_id, price, size, is_buy, price_increment_x18,
                           size_increment_x18, OrderType.POST_ONLY, reduce_only, expiration_sec)
@@ -160,6 +215,7 @@ def place_ioc_order(product_id: int, price: float, size: float, is_buy: bool,
                      reduce_only: bool = False) -> dict:
     """Places an Immediate-or-Cancel order - the Nado equivalent of
     taker.py's IOC fires."""
+    _require_trading_enabled()
     client = get_client()
     order = _build_order(product_id, price, size, is_buy, price_increment_x18,
                           size_increment_x18, OrderType.IOC, reduce_only, 10.0)
@@ -183,6 +239,7 @@ def cancel_and_place(product_id: int, cancel_digest: str, price: float, size: fl
     nado-protocol 2.0.0's request model predates this API field, so the
     SDK still prepares and signs both transactions and we add the
     documented field to its serialized request before submission."""
+    _require_trading_enabled()
     client = get_client()
     order = _build_order(product_id, price, size, is_buy, price_increment_x18,
                           size_increment_x18, OrderType.POST_ONLY, reduce_only, expiration_sec)
@@ -220,6 +277,7 @@ def cancel_order(product_id: int, digest: str) -> dict:
     """Cancels a single resting order by digest - used when a decision
     says "no order should be resting here anymore" (not being
     replaced, just removed)."""
+    _require_trading_enabled()
     client = get_client()
     params = CancelOrdersParams(
         sender=get_subaccount_hex(),
@@ -237,6 +295,7 @@ def cancel_all_orders(product_id: int) -> dict:
     field is required/non-empty, so it can't express "cancel
     everything" - this is the correct endpoint for that, confirmed via
     the SDK's actual class fields)."""
+    _require_trading_enabled()
     client = get_client()
     params = CancelProductOrdersParams(
         sender=get_subaccount_hex(),

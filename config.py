@@ -75,10 +75,10 @@ BINANCE_WHISPER_SLOW_HALFLIFE_SEC = 5.0
 # margin/leverage sizing manually the same way as before, so these are
 # starting points to adjust, not derived from anything Nado-specific.
 MARKET_MAX_NOTIONAL_USD = {
-    "PUMP/USD": 40.0,
+    "PUMP/USD": 25.0,
 }
 MARKET_TAKER_MAX_NOTIONAL_USD = {
-    "PUMP/USD": 40.0,
+    "PUMP/USD": 25.0,
 }
 
 # Leverage - confirmed by you directly (10x on Nado for PUMP). Not
@@ -91,7 +91,7 @@ MARKET_LEVERAGE = {
     "PUMP/USD": 10,
 }
 DEFAULT_LEVERAGE = 10
-
+  
 # Conservative floor retained for maker and emergency sizing. Normal
 # taker entries use the separate smaller floor below.
 MIN_NOTIONAL_USD = 100.0
@@ -118,18 +118,45 @@ KILL_SWITCH_ACTION_FAILURE_WINDOW_SEC = 1.0
 KILL_SWITCH_ACTION_FAILURE_THRESHOLD = 10
 RATE_LIMIT_PAUSE_SEC = 1.0
 SHUTDOWN_CLOSE_SLIPPAGE_BPS = 50.0
+# SL submits first from the trigger quote, then widens only if still open.
+STOP_LOSS_CLOSE_SLIPPAGE_BPS = 100.0
+STOP_LOSS_CLOSE_MAX_SLIPPAGE_BPS = 500.0
 SHUTDOWN_MAX_ATTEMPTS = 5
 SHUTDOWN_RETRY_SEC = 0.25
-STOP_LOSS_BPS = 60.0
-STOP_LOSS_COOLDOWN_SEC = 300.0
+# D: initial first-fill stop and one fixed, full-position maker target.
+# At +100 bps, protect 20% of peak profit; never move the stop backward.
+# No partial targets or signal-driven position exits.
+STOP_LOSS_BPS = 30.0
+TRAILING_ACTIVATION_BPS = 100.0
+TRAILING_PROFIT_LOCK_RATIO = 0.20
+TAKE_PROFIT_BPS = 200.0
+STOP_LOSS_COOLDOWN_SEC = 180.0
+# Master execution switch, read on process startup. False runs the same
+# feeds/calculations/logging with ZERO order actions (including cleanup/SL/TP).
+# Logging-only startup requires flat configured markets and no open orders.
+TRADING_ENABLED = False
 MAKER_ENTRY_ENABLED = False
 TAKER_ENABLED = True
 TAKER_REQUIRED_EDGE_BPS = 9.0
 TAKER_FULL_SIZE_EDGE_BPS = 20.0
+TAKER_EXTRA_SLIPPAGE_TICKS = 2
 TAKER_COOLDOWN_SEC = 5.0
+# Phoenix GREEN (wt1/tradition) on completed Binance 1m candles only.
+# BUY below 20 / SELL above 80; permission expires at the next minute close.
+PHOENIX_ENTRY_FILTER_ENABLED = True
+PHOENIX_GREEN_BUY_BELOW = 20.0
+PHOENIX_GREEN_SELL_ABOVE = 80.0
+PHOENIX_MASTER = 9
+PHOENIX_TIME1 = 6
+PHOENIX_TIME2 = 3
 POLL_INTERVAL_SEC = 1.0
 POSITION_POLL_INTERVAL_SEC = 1.0
 REQUOTE_PRICE_BUFFER_BPS = 3.0
 REQUOTE_SIZE_BUFFER_PCT = 10.0
 LOG_RETENTION_DAYS = 14
 LOG_DEBUG_MIN_INTERVAL_SEC = 1.0
+# Separate compact, cycle-sampled Nado BBO history. Closed chunks are gzip.
+# At most one 4-MiB active file plus 14 compressed chunks (not 14 days).
+BBO_LOG_MAX_BYTES = 4194304
+BBO_LOG_BACKUP_COUNT = 14
+BBO_LOG_HEARTBEAT_SEC = 1.0

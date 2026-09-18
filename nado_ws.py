@@ -50,11 +50,12 @@ class NadoListener:
         self.subaccount_hex = subaccount_hex
         self._lock = threading.Lock()
         self._connected = False
-        self._latest_bbo = {}       # product_id -> (best_bid, best_ask, received_at)
+        self._latest_bbo = {}       # product_id -> (bid, ask, exchange_ns, received_ns)
         self._book_bids = {pid: {} for pid in product_ids}   # product_id -> {price: qty}
         self._book_asks = {pid: {} for pid in product_ids}
         self._last_max_ts = {pid: None for pid in product_ids}  # for gap detection
         self._new_fills = []
+        self._seen_fills = {}  # bounded, persists across reconnects
         self._thread = None
         self._update_event = update_event if update_event is not None else threading.Event()
 
@@ -74,7 +75,8 @@ class NadoListener:
         startup in main.py, using get_market_price (already confirmed
         working) - the WebSocket then keeps this updated from here on."""
         with self._lock:
-            self._latest_bbo[product_id] = (bid, ask, time.time())
+            # REST snapshots do not supply the BBO event timestamp.
+            self._latest_bbo[product_id] = (bid, ask, None, time.time_ns())
 
     def get_best_bid_ask(self, product_id: int):
         """Returns the latest BBO while the WebSocket is connected.
@@ -82,13 +84,21 @@ class NadoListener:
         This stream only publishes when the top of book changes, so the
         age of the latest value isn't a connection-health signal.
         """
+        snapshot = self.get_best_bid_ask_snapshot(product_id)
+        return snapshot[:2] if snapshot is not None else None
+
+    def get_best_bid_ask_snapshot(self, product_id: int):
+        """Return prices and their exchange/receipt timestamps atomically.
+
+        Both timestamps are Unix UTC nanoseconds. Exchange time is None
+        for REST seeds or BBO events without a valid timestamp.
+        """
         with self._lock:
             connected = self._connected
             entry = self._latest_bbo.get(product_id)
         if not connected or entry is None:
             return None
-        bid, ask, _received_at = entry
-        return bid, ask
+        return entry
 
     def get_depth(self, product_id: int):
         """Returns (bid_levels, ask_levels) as lists of (price, qty)
@@ -179,6 +189,7 @@ class NadoListener:
                 return
 
     def _handle_message(self, raw):
+        received_timestamp_ns = time.time_ns()
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError:
@@ -186,7 +197,7 @@ class NadoListener:
 
         msg_type = msg.get("type")
         if msg_type == "best_bid_offer":
-            self._handle_bbo(msg)
+            self._handle_bbo(msg, received_timestamp_ns)
         elif msg_type == "book_depth":
             self._handle_book_depth(msg)
         elif msg_type == "fill":
@@ -194,7 +205,9 @@ class NadoListener:
         # "result"/"id" acks from subscribe/ping requests are ignored -
         # nothing in main.py needs them.
 
-    def _handle_bbo(self, msg):
+    def _handle_bbo(self, msg, received_timestamp_ns=None):
+        if received_timestamp_ns is None:
+            received_timestamp_ns = time.time_ns()
         pid = msg.get("product_id")
         if pid is None:
             return
@@ -203,8 +216,14 @@ class NadoListener:
             ask = _from_x18(msg["ask_price"])
         except (KeyError, TypeError, ValueError):
             return
+        try:
+            exchange_timestamp_ns = int(msg["timestamp"])
+            if exchange_timestamp_ns <= 0:
+                exchange_timestamp_ns = None
+        except (KeyError, TypeError, ValueError):
+            exchange_timestamp_ns = None
         with self._lock:
-            self._latest_bbo[pid] = (bid, ask, time.time())
+            self._latest_bbo[pid] = (bid, ask, exchange_timestamp_ns, received_timestamp_ns)
         self._update_event.set()
 
     def _handle_book_depth(self, msg):
@@ -262,9 +281,29 @@ class NadoListener:
                 "is_taker": msg["is_taker"],
                 "fee": _from_x18(msg.get("fee", "0")),
                 "order_digest": msg.get("order_digest"),
+                "timestamp": msg.get("timestamp"),
+                "submission_idx": msg.get("submission_idx"),
+                "first_fill": False,
             }
+            # Integer x18 arithmetic distinguishes the FIRST partial fill
+            # from later fills even when notifications arrive out of order.
+            if all(msg.get(k) is not None for k in ("filled_qty", "remaining_qty", "original_qty")):
+                filled = abs(int(msg["filled_qty"]))
+                remaining = abs(int(msg["remaining_qty"]))
+                original = abs(int(msg["original_qty"]))
+                fill["first_fill"] = filled > 0 and filled + remaining == original
+            fill["size"] = abs(fill["size"])
         except (KeyError, TypeError, ValueError):
             return
         with self._lock:
+            # A match batch can contain multiple fills for the same order;
+            # remaining_qty is needed in addition to submission_idx.
+            key = (fill["order_digest"], fill["submission_idx"], msg.get("remaining_qty"))
+            if all(part is not None for part in key):
+                if key in self._seen_fills:
+                    return
+                self._seen_fills[key] = None
+                if len(self._seen_fills) > 4096:
+                    self._seen_fills.pop(next(iter(self._seen_fills)))
             self._new_fills.append(fill)
         self._update_event.set()

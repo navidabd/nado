@@ -2,6 +2,9 @@ venv/
 __pycache__/
 *.py[cod]
 trading.log*
+nado_bbo.csv*
+nado_bbo_v2.csv*
+.bbo_dashboard/
 .env
 .env.*
 !.env.example

@@ -164,6 +164,12 @@ def decide_taker(
         limit_price = ceil_to_step(best_ask * (1.0 + edge_headroom_bps / 10_000.0), tick_size)
     else:
         limit_price = floor_to_step(best_bid * (1.0 - edge_headroom_bps / 10_000.0), tick_size)
+    # Allow two additional ticks beyond the existing edge-based limit.
+    # Work in tick counts so floating-point noise cannot add another tick.
+    if tick_size > 0:
+        limit_ticks = round(limit_price / tick_size)
+        extra_ticks = config.TAKER_EXTRA_SLIPPAGE_TICKS
+        limit_price = (limit_ticks + (extra_ticks if is_buy else -extra_ticks)) * tick_size
     if limit_price <= 0:
         return None, 0.0, 0.0
 
